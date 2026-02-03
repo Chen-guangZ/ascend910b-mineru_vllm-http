@@ -1,0 +1,23 @@
+database_url: "postgresql://postgres:123456@127.0.0.1:5432/my_db"
+
+dispatcher:
+  poll_interval_ms: 200          # 抢任务循环间隔
+  max_retries: 3
+  task_timeout_sec: 3600         # running 超过这个时间可视为卡住（可扩展做回收）
+  http_timeout_sec: 600
+  cooldown_sec: 60               # worker 连续失败后冷却
+  healthcheck_interval_sec: 3
+
+workers:
+  - worker_id: "npu0"
+    base_url: "http://127.0.0.1:30000"
+    device: "0"
+    weight: 1
+  - worker_id: "npu1"
+    base_url: "http://127.0.0.1:30001"
+    device: "1"
+    weight: 1
+  - worker_id: "npu2"
+    base_url: "http://127.0.0.1:30002"
+    device: "2"
+    weight: 1
