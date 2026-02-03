@@ -2,14 +2,21 @@ import os
 import uuid
 import json
 import shutil
+import logging
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
-from fastapi.responses import JSONResponse
 
 from app.db import DB
 from app.models import TaskCreate, TaskOut, WorkerOut
 from app.settings import load_config
 from app.scheduler import Scheduler
+
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("dispatcher")
 
 # 配置加载
 CFG_PATH = os.getenv("APP_CONFIG", "config.yaml")
@@ -35,11 +42,13 @@ def prepare_task_out(row) -> dict:
 
 @app.on_event("startup")
 async def startup():
+    logger.info("dispatcher starting: config=%s upload_dir=%s", CFG_PATH, UPLOAD_DIR)
     await db.connect()
     await scheduler.start()
 
 @app.on_event("shutdown")
 async def shutdown():
+    logger.info("dispatcher shutting down")
     await scheduler.stop()
     await db.close()
 
@@ -55,6 +64,7 @@ async def create_task(req: TaskCreate):
     if req.request_id:
         row = await db.fetchrow("select * from tasks where request_id=$1", req.request_id)
         if row:
+            logger.info("task deduplicated by request_id=%s -> task_id=%s", req.request_id, row["task_id"])
             return TaskOut(**prepare_task_out(row))
 
     # 存入数据库时将 dict 转为 JSON 字符串
@@ -67,6 +77,7 @@ async def create_task(req: TaskCreate):
         """,
         task_id, req.request_id, req.file_name, req.file_path, req.priority, req.backend, options_str, req.user_id
     )
+    logger.info("task created: task_id=%s file_name=%s priority=%s", task_id, req.file_name, req.priority)
 
     row = await db.fetchrow("select * from tasks where task_id=$1", task_id)
     return TaskOut(**prepare_task_out(row))
@@ -100,6 +111,7 @@ async def upload_task(
         row = await db.fetchrow("select * from tasks where request_id=$1", request_id)
         if row:
             # 使用辅助函数解析，防止 Pydantic 验证字符串失败
+            logger.info("upload deduplicated by request_id=%s -> task_id=%s", request_id, row["task_id"])
             return TaskOut(**prepare_task_out(row))
 
     task_id = str(uuid.uuid4())
@@ -126,6 +138,7 @@ async def upload_task(
         json.dumps(options), # 存入数据库需转为字符串
         user_id
     )
+    logger.info("task uploaded: task_id=%s file_name=%s size_bytes=%s", task_id, file.filename, save_path.stat().st_size)
 
     # 重新查询并返回
     row = await db.fetchrow("select * from tasks where task_id=$1", task_id)

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 from datetime import datetime, timezone
 
@@ -6,6 +7,8 @@ from app.db import DB
 from app.settings import AppCfg
 from app.worker_client import WorkerClient
 from app.models import WorkerProcessRequest
+
+logger = logging.getLogger(__name__)
 
 
 def utcnow():
@@ -31,11 +34,16 @@ class Scheduler:
         self._stop = asyncio.Event()
         self.cooldown = Cooldown()
         self.clients: dict[str, WorkerClient] = {}
+        self._healthcheck_task: asyncio.Task | None = None
+        self._dispatch_task: asyncio.Task | None = None
+        self._running_jobs: set[asyncio.Task] = set()
+        self._max_parallel_dispatch = max(1, len(cfg.workers))
 
     async def start(self):
         # 初始化 http clients
         for w in self.cfg.workers:
             self.clients[w.worker_id] = WorkerClient(w.base_url, self.cfg.dispatcher.http_timeout_sec)
+            logger.info("worker client ready: worker_id=%s base_url=%s", w.worker_id, w.base_url)
 
         # 注册/更新 workers 表
         for w in self.cfg.workers:
@@ -52,11 +60,20 @@ class Scheduler:
                 w.worker_id, w.base_url, w.device, w.weight
             )
 
-        asyncio.create_task(self._healthcheck_loop())
-        asyncio.create_task(self._dispatch_loop())
+        self._healthcheck_task = asyncio.create_task(self._healthcheck_loop())
+        self._dispatch_task = asyncio.create_task(self._dispatch_loop())
+        logger.info("scheduler started with %s workers", len(self.cfg.workers))
 
     async def stop(self):
         self._stop.set()
+        if self._dispatch_task:
+            await self._dispatch_task
+        if self._running_jobs:
+            logger.info("waiting for %s running task(s) to finish", len(self._running_jobs))
+            await asyncio.gather(*self._running_jobs, return_exceptions=True)
+            self._running_jobs.clear()
+        if self._healthcheck_task:
+            await self._healthcheck_task
         for c in self.clients.values():
             await c.close()
 
@@ -84,6 +101,7 @@ class Scheduler:
                         """,
                         w.worker_id
                     )
+                    logger.debug("healthcheck ok: worker_id=%s", w.worker_id)
                 else:
                     await self.db.execute(
                         """
@@ -95,6 +113,7 @@ class Scheduler:
                         """,
                         w.worker_id, err
                     )
+                    logger.warning("healthcheck failed: worker_id=%s err=%s", w.worker_id, err)
             await asyncio.sleep(interval)
 
     async def _choose_worker(self) -> str | None:
@@ -104,7 +123,7 @@ class Scheduler:
             select worker_id, inflight, weight
               from workers
              where is_healthy=true
-             order by (inflight::float / greatest(weight,1)) asc, updated_at desc
+             order by (inflight::float / greatest(weight,1)) asc, random()
             """
         )
         for r in rows:
@@ -157,6 +176,7 @@ class Scheduler:
             )
 
             await tx.commit()
+            logger.info("task claimed: task_id=%s worker_id=%s file=%s", row["task_id"], worker_id, row["file_name"])
 
             return {
                 "task_id": row["task_id"],
@@ -192,6 +212,7 @@ class Scheduler:
                 """,
                 task_id, result_path
             )
+            logger.info("task succeeded: task_id=%s worker_id=%s result_path=%s", task_id, worker_id, result_path)
         else:
             if retry:
                 await self.db.execute(
@@ -206,6 +227,7 @@ class Scheduler:
                     """,
                     task_id, err
                 )
+                logger.warning("task failed, retry scheduled: task_id=%s worker_id=%s err=%s", task_id, worker_id, err)
             else:
                 await self.db.execute(
                     """
@@ -218,48 +240,78 @@ class Scheduler:
                     """,
                     task_id, err
                 )
+                logger.error("task failed permanently: task_id=%s worker_id=%s err=%s", task_id, worker_id, err)
+
+    async def _dispatch_one(self, job: dict):
+        max_retries = self.cfg.dispatcher.max_retries
+        task_id = job["task_id"]
+        worker_id = job["worker_id"]
+        retry_count = int(job["retry_count"] or 0)
+
+        try:
+            logger.info("dispatching task: task_id=%s worker_id=%s retry_count=%s", task_id, worker_id, retry_count)
+            req = WorkerProcessRequest(
+                task_id=task_id,
+                file_path=job["file_path"],
+                file_name=job["file_name"],
+                options=job["options"]
+            )
+            resp = await asyncio.wait_for(
+                self.clients[worker_id].process(req),
+                timeout=self.cfg.dispatcher.task_timeout_sec
+            )
+            await self._finish_task(
+                task_id=task_id,
+                worker_id=worker_id,
+                ok=True,
+                result_path=resp.result_path,
+                err=None,
+                retry=False
+            )
+        except Exception as e:
+            # 失败：worker cooldown，任务重试或失败
+            self.cooldown.set(worker_id, self.cfg.dispatcher.cooldown_sec)
+            err = f"{type(e).__name__}: {e}"
+            can_retry = retry_count < max_retries
+            await self._finish_task(
+                task_id=task_id,
+                worker_id=worker_id,
+                ok=False,
+                result_path=None,
+                err=err,
+                retry=can_retry
+            )
 
     async def _dispatch_loop(self):
         poll = self.cfg.dispatcher.poll_interval_ms / 1000.0
-        max_retries = self.cfg.dispatcher.max_retries
 
         while not self._stop.is_set():
-            job = await self._claim_one_task()
-            if not job:
+            # 补满并发槽位，确保空闲 worker 能尽快拿到任务
+            while len(self._running_jobs) < self._max_parallel_dispatch and not self._stop.is_set():
+                job = await self._claim_one_task()
+                if not job:
+                    break
+                task = asyncio.create_task(self._dispatch_one(job))
+                self._running_jobs.add(task)
+
+            if not self._running_jobs:
                 await asyncio.sleep(poll)
                 continue
 
-            task_id = job["task_id"]
-            worker_id = job["worker_id"]
-            retry_count = int(job["retry_count"] or 0)
+            done, _ = await asyncio.wait(
+                self._running_jobs,
+                timeout=poll,
+                return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                continue
 
-            try:
-                req = WorkerProcessRequest(
-                    task_id=task_id,
-                    file_path=job["file_path"],
-                    file_name=job["file_name"],
-                    options=job["options"]
-                )
-                resp = await self.clients[worker_id].process(req)
-                await self._finish_task(
-                    task_id=task_id,
-                    worker_id=worker_id,
-                    ok=True,
-                    result_path=resp.result_path,
-                    err=None,
-                    retry=False
-                )
-            except Exception as e:
-                # 失败：worker cooldown，任务重试或失败
-                self.cooldown.set(worker_id, self.cfg.dispatcher.cooldown_sec)
-                err = f"{type(e).__name__}: {e}"
-                can_retry = retry_count < max_retries
-                await self._finish_task(
-                    task_id=task_id,
-                    worker_id=worker_id,
-                    ok=False,
-                    result_path=None,
-                    err=err,
-                    retry=can_retry
-                )
-            await asyncio.sleep(0)  # 让出事件循环
+            self._running_jobs.difference_update(done)
+            for task in done:
+                # _dispatch_one 里已经兜底，这里只做保险日志
+                if task.cancelled():
+                    logger.warning("dispatch task cancelled")
+                    continue
+                exc = task.exception()
+                if exc:
+                    logger.exception("dispatch worker loop crashed: %s", exc)

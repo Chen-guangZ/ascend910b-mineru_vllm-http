@@ -10,14 +10,18 @@ dispatcher:
 
 workers:
   - worker_id: "npu0"
-    base_url: "http://127.0.0.1:30000"
+    base_url: "http://127.0.0.1:31000"
     device: "0"
     weight: 1
   - worker_id: "npu1"
-    base_url: "http://127.0.0.1:30001"
+    base_url: "http://127.0.0.1:31001"
     device: "1"
     weight: 1
   - worker_id: "npu2"
-    base_url: "http://127.0.0.1:30002"
+    base_url: "http://127.0.0.1:31002"
     device: "2"
+    weight: 1
+  - worker_id: "npu3"
+    base_url: "http://127.0.0.1:31003"
+    device: "3"
     weight: 1
