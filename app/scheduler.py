@@ -40,6 +40,10 @@ class Scheduler:
         self._max_parallel_dispatch = max(1, len(cfg.workers))
         self._health_state: dict[str, bool] = {}
         self._health_error: dict[str, str | None] = {}
+        self._stale_check_interval_sec = min(60, max(5, cfg.dispatcher.poll_interval_ms // 100))
+        self._last_stale_check_at = 0.0
+        self._no_worker_diag_interval_sec = 5.0
+        self._last_no_worker_diag_at = 0.0
 
     async def start(self):
         # 初始化 http clients
@@ -57,11 +61,16 @@ class Scheduler:
                   set base_url=excluded.base_url,
                       device=excluded.device,
                       weight=excluded.weight,
+                      inflight=0,
                       updated_at=now()
                 """,
                 w.worker_id, w.base_url, w.device, w.weight
             )
 
+        recovered = await self._recover_stale_running_tasks()
+        await self._reconcile_worker_inflight()
+        if recovered:
+            logger.warning("recovered %s stale running task(s) at startup", recovered)
         self._healthcheck_task = asyncio.create_task(self._healthcheck_loop())
         self._dispatch_task = asyncio.create_task(self._dispatch_loop())
         logger.info("scheduler started with %s workers", len(self.cfg.workers))
@@ -126,22 +135,125 @@ class Scheduler:
                     self._health_error[w.worker_id] = err
             await asyncio.sleep(interval)
 
-    async def _choose_worker(self) -> str | None:
-        # 从 DB 里取健康 worker + inflight 最小者（也可加权重）
+    async def _reconcile_worker_inflight(self):
+        worker_ids = [w.worker_id for w in self.cfg.workers]
+        await self.db.execute(
+            """
+            with worker_set as (
+                select unnest($1::text[]) as worker_id
+            ),
+            running as (
+                select worker_id, count(*)::int as cnt
+                  from tasks
+                 where status='running'
+                   and worker_id = any($1::text[])
+                 group by worker_id
+            )
+            update workers w
+               set inflight=coalesce(r.cnt, 0),
+                   updated_at=now()
+              from worker_set ws
+              left join running r on r.worker_id=ws.worker_id
+             where w.worker_id=ws.worker_id
+            """,
+            worker_ids,
+        )
+
+    async def _recover_stale_running_tasks(self) -> int:
+        timeout_sec = int(self.cfg.dispatcher.task_timeout_sec)
         rows = await self.db.fetch(
             """
-            select worker_id, inflight, weight
+            with stale as (
+                select task_id, worker_id
+                  from tasks
+                 where status='running'
+                   and started_at is not null
+                   and started_at < now() - ($1::int * interval '1 second')
+                 for update skip locked
+            )
+            update tasks t
+               set status='pending',
+                   worker_id=null,
+                   error_message=coalesce(t.error_message, '') || '; stale running reset by scheduler',
+                   updated_at=now()
+              from stale s
+             where t.task_id=s.task_id
+            returning t.task_id, s.worker_id
+            """,
+            timeout_sec,
+        )
+        if rows:
+            worker_ids = sorted({r["worker_id"] for r in rows if r["worker_id"]})
+            logger.warning(
+                "stale running tasks reset: count=%s worker_ids=%s timeout_sec=%s",
+                len(rows),
+                worker_ids,
+                timeout_sec,
+            )
+        return len(rows)
+
+    async def _claim_idle_worker(self, conn) -> str | None:
+        # 严格限制每个 worker 同时只跑 1 个任务：inflight 必须为 0。
+        cooled_workers = [wid for wid in self.cooldown.until if self.cooldown.in_cooldown(wid)]
+        row = await conn.fetchrow(
+            """
+            select worker_id
               from workers
              where is_healthy=true
-             order by (inflight::float / greatest(weight,1)) asc, random()
-            """
+               and inflight=0
+               and (
+                   coalesce(cardinality($1::text[]), 0) = 0
+                   or worker_id <> all($1::text[])
+               )
+             order by random()
+             for update skip locked
+             limit 1
+            """,
+            cooled_workers,
         )
-        for r in rows:
-            wid = r["worker_id"]
-            if self.cooldown.in_cooldown(wid):
-                continue
-            return wid
-        return None
+        if not row:
+            return None
+        return row["worker_id"]
+
+    async def _log_no_worker_diagnostics(self, conn, task_id: str):
+        now = time.monotonic()
+        if now - self._last_no_worker_diag_at < self._no_worker_diag_interval_sec:
+            return
+        self._last_no_worker_diag_at = now
+
+        worker_ids = [w.worker_id for w in self.cfg.workers]
+        rows = await conn.fetch(
+            """
+            select worker_id, is_healthy, inflight, last_error
+              from workers
+             where worker_id = any($1::text[])
+             order by worker_id
+            """,
+            worker_ids,
+        )
+
+        snapshots = []
+        for row in rows:
+            worker_id = row["worker_id"]
+            reasons: list[str] = []
+            if not row["is_healthy"]:
+                reasons.append("unhealthy")
+                if row["last_error"]:
+                    reasons.append(f"last_error={str(row['last_error'])[:80]}")
+            if int(row["inflight"] or 0) > 0:
+                reasons.append(f"inflight={row['inflight']}")
+            if self.cooldown.in_cooldown(worker_id):
+                remaining = max(1, int(self.cooldown.until[worker_id] - time.time()))
+                reasons.append(f"cooldown={remaining}s")
+            if not reasons:
+                reasons.append("eligible_but_locked")
+            snapshots.append(f"{worker_id}[{','.join(reasons)}]")
+
+        logger.warning(
+            "pending task waiting for worker: task_id=%s workers=%s",
+            task_id,
+            "; ".join(snapshots),
+        )
 
     async def _claim_one_task(self):
         # 用 SKIP LOCKED 抢一个 pending 任务
@@ -161,8 +273,9 @@ class Scheduler:
                 await tx.rollback()
                 return None
 
-            worker_id = await self._choose_worker()
+            worker_id = await self._claim_idle_worker(conn)
             if not worker_id:
+                await self._log_no_worker_diagnostics(conn, row["task_id"])
                 await tx.rollback()
                 return None
 
@@ -181,7 +294,7 @@ class Scheduler:
 
             # inflight +1
             await conn.execute(
-                "update workers set inflight=inflight+1, updated_at=now() where worker_id=$1",
+                "update workers set inflight=1, updated_at=now() where worker_id=$1",
                 worker_id
             )
 
@@ -296,6 +409,13 @@ class Scheduler:
         poll = self.cfg.dispatcher.poll_interval_ms / 1000.0
 
         while not self._stop.is_set():
+            now = time.monotonic()
+            if now - self._last_stale_check_at >= self._stale_check_interval_sec:
+                self._last_stale_check_at = now
+                recovered = await self._recover_stale_running_tasks()
+                if recovered:
+                    await self._reconcile_worker_inflight()
+
             # 补满并发槽位，确保空闲 worker 能尽快拿到任务
             while len(self._running_jobs) < self._max_parallel_dispatch and not self._stop.is_set():
                 job = await self._claim_one_task()
