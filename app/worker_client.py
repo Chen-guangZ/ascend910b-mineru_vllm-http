@@ -6,7 +6,10 @@ class WorkerClient:
     def __init__(self, base_url: str, timeout_sec: int):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout_sec
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec))
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_sec),
+            trust_env=False,
+        )
 
     async def close(self):
         await self._client.aclose()

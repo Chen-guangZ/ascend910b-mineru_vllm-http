@@ -4,7 +4,7 @@ dispatcher:
   poll_interval_ms: 200          # 抢任务循环间隔
   max_retries: 3
   task_timeout_sec: 3600         # running 超过这个时间可视为卡住（可扩展做回收）
-  http_timeout_sec: 600
+  http_timeout_sec: 3600
   cooldown_sec: 60               # worker 连续失败后冷却
   healthcheck_interval_sec: 3
 

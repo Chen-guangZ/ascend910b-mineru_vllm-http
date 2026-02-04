@@ -14,7 +14,7 @@ async def upload_single_file(client, url, file_path):
         }
         data = {
             "priority": "2",
-            "user_id": "admin_test",
+            "user_id": "admin_test1",
             "request_id": f"req_{path_obj.stem}", # 使用文件名作为简易ID
         }
 

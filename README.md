@@ -1,212 +1,187 @@
-# Mineru NPU Dispatcher
+# Mineru NPU Dispatcher（中文文档）
 
-Async task dispatcher for routing PDF processing jobs to multiple Mineru worker adapters.
+这是一个用于 PDF 解析任务的异步调度系统：  
+由 Dispatcher 负责排队和分发，由多个 Adapter 对接 MinerU 后端执行实际解析。
 
-## What this project does
+## 项目功能
 
-- Receives file tasks through HTTP (`/v1/tasks` and `/v1/tasks/upload`)
-- Stores task state in PostgreSQL
-- Health-checks worker adapters
-- Dispatches tasks to healthy workers with load balancing
-- Retries failed tasks with cooldown
-- Exposes task/worker status APIs for monitoring
+- 提供任务创建接口（文件路径 / 文件上传）
+- 任务状态持久化到 PostgreSQL
+- 定时健康检查 Worker（Adapter）
+- 按负载分配任务，支持失败重试与冷却
+- 提供任务与 Worker 状态查询接口
 
-## Architecture
+## 架构说明
 
-1. Client uploads a task to dispatcher (`app/main.py`, default port `8000`)
-2. Dispatcher writes task into `tasks` table as `pending`
-3. Scheduler (`app/scheduler.py`) claims pending tasks and selects a healthy worker
-4. Worker adapter (`adapter/main.py`, default ports `31000+`) calls local `mineru` CLI
-5. Adapter returns `result_path`, dispatcher marks task `succeeded` or `failed`
+1. 客户端请求 Dispatcher 创建任务（`/v1/tasks` 或 `/v1/tasks/upload`）
+2. 任务写入 `tasks` 表，初始状态为 `pending`
+3. Scheduler 抢占待处理任务并选择健康 Worker
+4. Dispatcher 调用对应 Adapter 的 `/process`
+5. Adapter 调用 `mineru.cli.common.do_parse(...)` 执行解析
+6. Dispatcher 根据执行结果更新任务状态（`succeeded` / `failed` / 重试）
 
-## Load balancing strategy (current)
+> 当前 Adapter 已改为 Python 直接调用 `do_parse`，不再依赖 `mineru` CLI 子进程。
 
-The scheduler is now concurrent and load-aware:
+## 目录结构（关键）
 
-- **Concurrent dispatch**: runs multiple jobs in parallel (up to `len(workers)`)
-- **Worker selection**: choose lowest `inflight / weight`
-- **Tie break**: random (`random()`) to avoid always picking the same worker
-- **Health gate**: only `is_healthy=true` workers are eligible
-- **Failure handling**:
-  - failed worker enters cooldown (`cooldown_sec`)
-  - task is retried until `max_retries`
-  - after retries exhausted, task becomes `failed`
-- **Timeout control**: each worker call is wrapped by `task_timeout_sec`
+- `app/main.py`：Dispatcher API 入口
+- `app/scheduler.py`：调度、重试、状态更新
+- `app/worker_client.py`：Dispatcher -> Adapter 的 HTTP 调用
+- `adapter/main.py`：Adapter 服务（`/health`、`/process`）
+- `config.yaml`：运行配置
+- `scripts/init_db.sql`：数据库初始化脚本
+- `start-all.sh`：容器内一键启动 MinerU 后端 + Adapter
+- `stop-all.sh`：容器内一键停止 MinerU 后端 + Adapter
 
-## Requirements
+## 运行环境
 
 - Python 3.10+
 - PostgreSQL 13+
-- Mineru CLI available on PATH (or set `MINERU_BIN`)
-- Linux shell for `start-adapter.sh` (recommended server flow)
+- Linux Bash 环境（容器内执行脚本）
+- `mineru-openai-server` 可执行
+- Adapter 所在 Python 环境可导入：
+  - `from mineru.cli.common import do_parse, read_fn`
 
-Install Python deps:
+安装依赖：
 
 ```bash
 pip install -r requierments.txt
 ```
 
-## Database setup
-
-Create database and initialize tables:
+## 数据库初始化
 
 ```bash
 psql -U postgres -d my_db -f scripts/init_db.sql
 ```
 
-Default DSN in `config.yaml`:
+默认数据库配置（`config.yaml`）：
 
 ```yaml
 database_url: "postgresql://postgres:123456@127.0.0.1:5432/my_db"
 ```
 
-## Configuration
+## 配置说明（config.yaml）
 
-Main config file: `config.yaml`
+### dispatcher
 
-- `dispatcher.poll_interval_ms`: scheduling poll interval
-- `dispatcher.max_retries`: retry count
-- `dispatcher.task_timeout_sec`: timeout per task dispatch call
-- `dispatcher.http_timeout_sec`: HTTP timeout to worker
-- `dispatcher.cooldown_sec`: worker cooldown after failure
-- `dispatcher.healthcheck_interval_sec`: health check interval
-- `workers[]`: worker registry (id/base_url/device/weight)
+- `poll_interval_ms`：调度轮询间隔
+- `max_retries`：最大重试次数
+- `task_timeout_sec`：单个任务调度调用总超时（`asyncio.wait_for`）
+- `http_timeout_sec`：Dispatcher 调 Adapter 的 HTTP 超时（`httpx`）
+- `cooldown_sec`：Worker 失败后冷却时间
+- `healthcheck_interval_sec`：健康检查间隔
 
-Example worker mapping:
+### workers
 
-- `npu0 -> http://127.0.0.1:31000`
-- `npu1 -> http://127.0.0.1:31001`
-- `npu2 -> http://127.0.0.1:31002`
-- `npu3 -> http://127.0.0.1:31003`
+- 配置 Worker 列表（`worker_id`、`base_url`、`device`、`weight`）
+- 常见映射示例：
+  - `npu0 -> http://127.0.0.1:31000`
+  - `npu1 -> http://127.0.0.1:31001`
+  - `npu2 -> http://127.0.0.1:31002`
+  - `npu3 -> http://127.0.0.1:31003`
 
-## Start services
+## 启动方式
 
-### 1) Start your Mineru backend services
-
-Make sure backend endpoints exist on ports like `30000-30003`.
-
-### 2) Start adapters
-
-Using provided script:
+### A. 容器内一键启动（MinerU 后端 + Adapter）
 
 ```bash
-bash start-adapter.sh
+chmod +x start-all.sh stop-all.sh
+./start-all.sh
 ```
 
-By default it starts:
+默认参数：
 
-- adapter `31000` -> mineru backend `30000`
-- adapter `31001` -> mineru backend `30001`
-- adapter `31002` -> mineru backend `30002`
-- adapter `31003` -> mineru backend `30003`
+- `DEVICES_CSV=0,1,2,3`
+- `MINERU_BASE_PORT=30000`
+- `ADAPTER_BASE_PORT=31000`
+- `ENGINE=vllm`
+- `MEM_UTIL=0.8`
+- `MINERU_WARMUP_SEC=2`
 
-Script logs:
+示例（只启两张卡）：
 
-- `logs/adapter_31000.log` ... `logs/adapter_31003.log`
+```bash
+DEVICES_CSV=0,1 MINERU_BASE_PORT=30000 ADAPTER_BASE_PORT=31000 ./start-all.sh
+```
 
-### 3) Start dispatcher
+### B. 容器内一键停止
+
+```bash
+./stop-all.sh
+```
+
+### C. 外部手动启动 Dispatcher（推荐与你现网一致）
+
+在容器外虚拟环境启动主调度服务：
 
 ```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-## API overview
+## API 概览
 
-- `GET /health`: dispatcher health
-- `POST /v1/tasks`: create task by file path
-- `POST /v1/tasks/upload`: upload file and create task
-- `GET /v1/tasks/{task_id}`: query task status/result
-- `GET /v1/workers`: query worker health/inflight/error
+### Dispatcher
 
-## Typical test flow
+- `GET /health`
+- `POST /v1/tasks`
+- `POST /v1/tasks/upload`
+- `GET /v1/tasks/{task_id}`
+- `GET /v1/workers`
 
-### Upload one PDF and poll progress
+### Adapter
 
-Use `test-upload.py`:
+- `GET /health`
+  - 返回 `parse_mode=do_parse`
+  - 返回 `mineru_ready`（是否成功导入 MinerU Python 模块）
+- `POST /process`
 
-```bash
-export TEST_PDF_PATH=/path/to/file.pdf
-export DISPATCHER_URL=http://127.0.0.1:8000
-python test-upload.py
-```
+## Adapter 的 do_parse 行为
 
-The script prints progress transitions:
+`adapter/main.py` 默认参数：
 
-- `pending -> running -> succeeded/failed`
-- selected `worker_id`
-- `retry_count`
+- `backend = vlm-http-client`
+- `server_url = MINERU_BASE_URL`
+- `p_lang = ch`
+- `f_dump_orig_pdf = false`
+- `f_draw_layout_bbox = false`
+- `f_dump_md = true`
 
-### Upload a folder (optional helper)
+可通过任务 `options` 覆盖：
 
-`upload-folder.py` can submit many PDFs. Edit folder path first.
+- `backend`
+- `server_url` / `mineru_base_url`
+- `p_lang` / `p_lang_list`
+- `f_dump_orig_pdf`
+- `f_draw_layout_bbox`
+- `f_dump_md`
 
-## Runtime logs and monitoring
+## 日志与输出
 
-Set log level:
+- 日志目录：`logs/`
+  - `mineru_<port>.log`
+  - `adapter_<port>.log`
+- PID 目录：`pids/`
+- 输出目录：`output/<task_id>/`
 
-```bash
-export LOG_LEVEL=INFO
-```
+## 状态流转
 
-Dispatcher logs include:
+- `pending`：待调度
+- `running`：已分配到 Worker 执行中
+- `succeeded`：执行成功，写入 `result_path`
+- `failed`：重试耗尽或不可恢复失败
 
-- task created/uploaded
-- task claimed and worker chosen
-- dispatch start
-- task succeeded/failed/retry
-- worker health check failures
+## 常见问题排查
 
-Adapter logs include:
+1. Worker 日志显示处理完成，但数据库是 `failed` 且 `error_message=ReadTimeout`
+   - 根因通常是 Dispatcher 等待 Adapter HTTP 响应超时（`http_timeout_sec`）
+   - 建议调大 `http_timeout_sec`，并确保 `task_timeout_sec >= http_timeout_sec`
 
-- task start/end
-- streamed Mineru CLI output lines
-- CLI return code on failure
+2. 任务长期 `pending`
+   - 检查 `GET /v1/workers` 是否有健康 Worker
+   - 检查 Adapter `/health`、端口映射是否正确
 
-Useful checks:
+3. Adapter `/health` 中 `mineru_ready=false`
+   - Adapter 运行环境未正确安装/导入 MinerU Python 包
 
-```bash
-curl http://127.0.0.1:8000/v1/workers
-curl http://127.0.0.1:31000/health
-curl http://127.0.0.1:31001/health
-curl http://127.0.0.1:31002/health
-curl http://127.0.0.1:31003/health
-```
-
-## Task states
-
-- `pending`: waiting in queue
-- `running`: assigned to worker
-- `succeeded`: finished with `result_path`
-- `failed`: permanently failed after retries or non-retryable failure
-
-## Common troubleshooting
-
-1. All tasks go to one worker
-   - Check `GET /v1/workers`: only one may be healthy
-   - Check adapter `/health` and backend reachability
-   - Verify each adapter points to a different Mineru backend port
-
-2. Task stays `pending`
-   - Dispatcher cannot find healthy worker
-   - Scheduler not started or DB connectivity issue
-
-3. Task always fails quickly
-   - `mineru` not found (`MINERU_BIN`)
-   - bad file path / permission
-   - backend service unavailable
-
-4. Request looks accepted but no progress
-   - use `GET /v1/tasks/{task_id}` and dispatcher logs
-   - inspect adapter log files under `logs/`
-
-## Important files
-
-- `app/main.py`: dispatcher API
-- `app/scheduler.py`: scheduling and load balancing
-- `app/worker_client.py`: worker HTTP client
-- `adapter/main.py`: worker adapter process endpoint
-- `scripts/init_db.sql`: database schema
-- `config.yaml`: runtime config
-- `start-adapter.sh`: adapter startup script
-- `test-upload.py`: upload + status polling demo
-
+4. 某些 Worker 总是拿不到任务
+   - 检查 `workers` 配置、`weight`、健康状态和 cooldown 情况

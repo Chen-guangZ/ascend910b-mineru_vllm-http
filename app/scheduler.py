@@ -38,6 +38,8 @@ class Scheduler:
         self._dispatch_task: asyncio.Task | None = None
         self._running_jobs: set[asyncio.Task] = set()
         self._max_parallel_dispatch = max(1, len(cfg.workers))
+        self._health_state: dict[str, bool] = {}
+        self._health_error: dict[str, str | None] = {}
 
     async def start(self):
         # 初始化 http clients
@@ -101,7 +103,10 @@ class Scheduler:
                         """,
                         w.worker_id
                     )
-                    logger.debug("healthcheck ok: worker_id=%s", w.worker_id)
+                    if self._health_state.get(w.worker_id) is not True:
+                        logger.info("healthcheck recovered: worker_id=%s", w.worker_id)
+                    self._health_state[w.worker_id] = True
+                    self._health_error[w.worker_id] = None
                 else:
                     await self.db.execute(
                         """
@@ -113,7 +118,12 @@ class Scheduler:
                         """,
                         w.worker_id, err
                     )
-                    logger.warning("healthcheck failed: worker_id=%s err=%s", w.worker_id, err)
+                    prev_ok = self._health_state.get(w.worker_id)
+                    prev_err = self._health_error.get(w.worker_id)
+                    if prev_ok is not False or prev_err != err:
+                        logger.warning("healthcheck failed: worker_id=%s err=%s", w.worker_id, err)
+                    self._health_state[w.worker_id] = False
+                    self._health_error[w.worker_id] = err
             await asyncio.sleep(interval)
 
     async def _choose_worker(self) -> str | None:
