@@ -19,6 +19,9 @@ class DispatcherCfg:
     http_timeout_sec: int = 600
     cooldown_sec: int = 60
     healthcheck_interval_sec: int = 3
+    reconcile_interval_sec: int = 5
+    reconcile_not_found_sec: int = 30
+    pending_timeout_sec: int = 0
 
 
 @dataclass

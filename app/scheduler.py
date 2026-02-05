@@ -2,16 +2,17 @@ import asyncio
 import logging
 import time
 from datetime import datetime, timezone
+from typing import Any
 
 from app.db import DB
+from app.models import WorkerProcessRequest
 from app.settings import AppCfg
 from app.worker_client import WorkerClient
-from app.models import WorkerProcessRequest
 
 logger = logging.getLogger(__name__)
 
 
-def utcnow():
+def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
@@ -36,22 +37,17 @@ class Scheduler:
         self.clients: dict[str, WorkerClient] = {}
         self._healthcheck_task: asyncio.Task | None = None
         self._dispatch_task: asyncio.Task | None = None
+        self._reconcile_task: asyncio.Task | None = None
         self._running_jobs: set[asyncio.Task] = set()
         self._max_parallel_dispatch = max(1, len(cfg.workers))
         self._health_state: dict[str, bool] = {}
         self._health_error: dict[str, str | None] = {}
-        self._stale_check_interval_sec = min(60, max(5, cfg.dispatcher.poll_interval_ms // 100))
-        self._last_stale_check_at = 0.0
-        self._no_worker_diag_interval_sec = 5.0
-        self._last_no_worker_diag_at = 0.0
 
     async def start(self):
-        # 初始化 http clients
         for w in self.cfg.workers:
             self.clients[w.worker_id] = WorkerClient(w.base_url, self.cfg.dispatcher.http_timeout_sec)
             logger.info("worker client ready: worker_id=%s base_url=%s", w.worker_id, w.base_url)
 
-        # 注册/更新 workers 表
         for w in self.cfg.workers:
             await self.db.execute(
                 """
@@ -64,14 +60,16 @@ class Scheduler:
                       inflight=0,
                       updated_at=now()
                 """,
-                w.worker_id, w.base_url, w.device, w.weight
+                w.worker_id,
+                w.base_url,
+                w.device,
+                w.weight,
             )
 
-        recovered = await self._recover_stale_running_tasks()
-        await self._reconcile_worker_inflight()
-        if recovered:
-            logger.warning("recovered %s stale running task(s) at startup", recovered)
+        await self._reconcile_running_tasks_once(startup=True)
+
         self._healthcheck_task = asyncio.create_task(self._healthcheck_loop())
+        self._reconcile_task = asyncio.create_task(self._reconcile_loop())
         self._dispatch_task = asyncio.create_task(self._dispatch_loop())
         logger.info("scheduler started with %s workers", len(self.cfg.workers))
 
@@ -85,6 +83,8 @@ class Scheduler:
             self._running_jobs.clear()
         if self._healthcheck_task:
             await self._healthcheck_task
+        if self._reconcile_task:
+            await self._reconcile_task
         for c in self.clients.values():
             await c.close()
 
@@ -97,7 +97,6 @@ class Scheduler:
                 try:
                     ok = await self.clients[w.worker_id].health()
                 except Exception as e:
-                    ok = False
                     err = str(e)
 
                 if ok:
@@ -110,7 +109,7 @@ class Scheduler:
                                updated_at=now()
                          where worker_id=$1
                         """,
-                        w.worker_id
+                        w.worker_id,
                     )
                     if self._health_state.get(w.worker_id) is not True:
                         logger.info("healthcheck recovered: worker_id=%s", w.worker_id)
@@ -125,7 +124,8 @@ class Scheduler:
                                updated_at=now()
                          where worker_id=$1
                         """,
-                        w.worker_id, err
+                        w.worker_id,
+                        err,
                     )
                     prev_ok = self._health_state.get(w.worker_id)
                     prev_err = self._health_error.get(w.worker_id)
@@ -135,128 +135,23 @@ class Scheduler:
                     self._health_error[w.worker_id] = err
             await asyncio.sleep(interval)
 
-    async def _reconcile_worker_inflight(self):
-        worker_ids = [w.worker_id for w in self.cfg.workers]
-        await self.db.execute(
-            """
-            with worker_set as (
-                select unnest($1::text[]) as worker_id
-            ),
-            running as (
-                select worker_id, count(*)::int as cnt
-                  from tasks
-                 where status='running'
-                   and worker_id = any($1::text[])
-                 group by worker_id
-            )
-            update workers w
-               set inflight=coalesce(r.cnt, 0),
-                   updated_at=now()
-              from worker_set ws
-              left join running r on r.worker_id=ws.worker_id
-             where w.worker_id=ws.worker_id
-            """,
-            worker_ids,
-        )
-
-    async def _recover_stale_running_tasks(self) -> int:
-        timeout_sec = int(self.cfg.dispatcher.task_timeout_sec)
+    async def _choose_worker(self) -> str | None:
         rows = await self.db.fetch(
             """
-            with stale as (
-                select task_id, worker_id
-                  from tasks
-                 where status='running'
-                   and started_at is not null
-                   and started_at < now() - ($1::int * interval '1 second')
-                 for update skip locked
-            )
-            update tasks t
-               set status='pending',
-                   worker_id=null,
-                   error_message=coalesce(t.error_message, '') || '; stale running reset by scheduler',
-                   updated_at=now()
-              from stale s
-             where t.task_id=s.task_id
-            returning t.task_id, s.worker_id
-            """,
-            timeout_sec,
-        )
-        if rows:
-            worker_ids = sorted({r["worker_id"] for r in rows if r["worker_id"]})
-            logger.warning(
-                "stale running tasks reset: count=%s worker_ids=%s timeout_sec=%s",
-                len(rows),
-                worker_ids,
-                timeout_sec,
-            )
-        return len(rows)
-
-    async def _claim_idle_worker(self, conn) -> str | None:
-        # 严格限制每个 worker 同时只跑 1 个任务：inflight 必须为 0。
-        cooled_workers = [wid for wid in self.cooldown.until if self.cooldown.in_cooldown(wid)]
-        row = await conn.fetchrow(
-            """
-            select worker_id
+            select worker_id, inflight, weight
               from workers
              where is_healthy=true
-               and inflight=0
-               and (
-                   coalesce(cardinality($1::text[]), 0) = 0
-                   or worker_id <> all($1::text[])
-               )
-             order by random()
-             for update skip locked
-             limit 1
-            """,
-            cooled_workers,
-        )
-        if not row:
-            return None
-        return row["worker_id"]
-
-    async def _log_no_worker_diagnostics(self, conn, task_id: str):
-        now = time.monotonic()
-        if now - self._last_no_worker_diag_at < self._no_worker_diag_interval_sec:
-            return
-        self._last_no_worker_diag_at = now
-
-        worker_ids = [w.worker_id for w in self.cfg.workers]
-        rows = await conn.fetch(
+             order by (inflight::float / greatest(weight,1)) asc, random()
             """
-            select worker_id, is_healthy, inflight, last_error
-              from workers
-             where worker_id = any($1::text[])
-             order by worker_id
-            """,
-            worker_ids,
         )
-
-        snapshots = []
-        for row in rows:
-            worker_id = row["worker_id"]
-            reasons: list[str] = []
-            if not row["is_healthy"]:
-                reasons.append("unhealthy")
-                if row["last_error"]:
-                    reasons.append(f"last_error={str(row['last_error'])[:80]}")
-            if int(row["inflight"] or 0) > 0:
-                reasons.append(f"inflight={row['inflight']}")
-            if self.cooldown.in_cooldown(worker_id):
-                remaining = max(1, int(self.cooldown.until[worker_id] - time.time()))
-                reasons.append(f"cooldown={remaining}s")
-            if not reasons:
-                reasons.append("eligible_but_locked")
-            snapshots.append(f"{worker_id}[{','.join(reasons)}]")
-
-        logger.warning(
-            "pending task waiting for worker: task_id=%s workers=%s",
-            task_id,
-            "; ".join(snapshots),
-        )
+        for r in rows:
+            wid = r["worker_id"]
+            if self.cooldown.in_cooldown(wid):
+                continue
+            return wid
+        return None
 
     async def _claim_one_task(self):
-        # 用 SKIP LOCKED 抢一个 pending 任务
         conn, tx = await self.db.transaction()
         try:
             row = await conn.fetchrow(
@@ -273,13 +168,11 @@ class Scheduler:
                 await tx.rollback()
                 return None
 
-            worker_id = await self._claim_idle_worker(conn)
+            worker_id = await self._choose_worker()
             if not worker_id:
-                await self._log_no_worker_diagnostics(conn, row["task_id"])
                 await tx.rollback()
                 return None
 
-            # 标记 running，并绑定 worker
             await conn.execute(
                 """
                 update tasks
@@ -289,13 +182,13 @@ class Scheduler:
                        updated_at=now()
                  where task_id=$1
                 """,
-                row["task_id"], worker_id
+                row["task_id"],
+                worker_id,
             )
 
-            # inflight +1
             await conn.execute(
-                "update workers set inflight=1, updated_at=now() where worker_id=$1",
-                worker_id
+                "update workers set inflight=inflight+1, updated_at=now() where worker_id=$1",
+                worker_id,
             )
 
             await tx.commit()
@@ -307,7 +200,7 @@ class Scheduler:
                 "file_path": row["file_path"],
                 "options": row["options"],
                 "retry_count": row["retry_count"],
-                "worker_id": worker_id
+                "worker_id": worker_id,
             }
         except Exception:
             await tx.rollback()
@@ -315,11 +208,18 @@ class Scheduler:
         finally:
             await self.db.pool.release(conn)  # type: ignore
 
-    async def _finish_task(self, task_id: str, worker_id: str, ok: bool, result_path: str | None, err: str | None, retry: bool):
-        # inflight -1 必须执行
+    async def _finish_task(
+        self,
+        task_id: str,
+        worker_id: str,
+        ok: bool,
+        result_path: str | None,
+        err: str | None,
+        retry: bool,
+    ):
         await self.db.execute(
             "update workers set inflight=greatest(inflight-1,0), updated_at=now() where worker_id=$1",
-            worker_id
+            worker_id,
         )
 
         if ok:
@@ -333,39 +233,191 @@ class Scheduler:
                        updated_at=now()
                  where task_id=$1
                 """,
-                task_id, result_path
+                task_id,
+                result_path,
             )
             logger.info("task succeeded: task_id=%s worker_id=%s result_path=%s", task_id, worker_id, result_path)
-        else:
-            if retry:
-                await self.db.execute(
-                    """
-                    update tasks
-                       set status='pending',
-                           retry_count=retry_count+1,
-                           error_message=$2,
-                           worker_id=null,
-                           updated_at=now()
-                     where task_id=$1
-                    """,
-                    task_id, err
-                )
-                logger.warning("task failed, retry scheduled: task_id=%s worker_id=%s err=%s", task_id, worker_id, err)
-            else:
-                await self.db.execute(
-                    """
-                    update tasks
-                       set status='failed',
-                           completed_at=now(),
-                           error_message=$2,
-                           updated_at=now()
-                     where task_id=$1
-                    """,
-                    task_id, err
-                )
-                logger.error("task failed permanently: task_id=%s worker_id=%s err=%s", task_id, worker_id, err)
+            return
 
-    async def _dispatch_one(self, job: dict):
+        if retry:
+            await self.db.execute(
+                """
+                update tasks
+                   set status='pending',
+                       retry_count=retry_count+1,
+                       error_message=$2,
+                       worker_id=null,
+                       updated_at=now()
+                 where task_id=$1
+                """,
+                task_id,
+                err,
+            )
+            logger.warning("task failed, retry scheduled: task_id=%s worker_id=%s err=%s", task_id, worker_id, err)
+        else:
+            await self.db.execute(
+                """
+                update tasks
+                   set status='failed',
+                       completed_at=now(),
+                       error_message=$2,
+                       updated_at=now()
+                 where task_id=$1
+                """,
+                task_id,
+                err,
+            )
+            logger.error("task failed permanently: task_id=%s worker_id=%s err=%s", task_id, worker_id, err)
+
+    async def _requeue_task(self, task_id: str, worker_id: str | None, reason: str):
+        if worker_id:
+            await self.db.execute(
+                "update workers set inflight=greatest(inflight-1,0), updated_at=now() where worker_id=$1",
+                worker_id,
+            )
+        await self.db.execute(
+            """
+            update tasks
+               set status='pending',
+                   worker_id=null,
+                   error_message=$2,
+                   updated_at=now()
+             where task_id=$1
+            """,
+            task_id,
+            reason,
+        )
+        logger.warning("task requeued by reconcile: task_id=%s worker_id=%s reason=%s", task_id, worker_id, reason)
+
+    async def _fail_old_pending_tasks_once(self):
+        timeout_sec = int(self.cfg.dispatcher.pending_timeout_sec or 0)
+        if timeout_sec <= 0:
+            return
+
+        rows = await self.db.fetch(
+            """
+            select task_id
+              from tasks
+             where status='pending'
+               and created_at < now() - make_interval(secs => $1::int)
+            """,
+            timeout_sec,
+        )
+        for row in rows:
+            await self.db.execute(
+                """
+                update tasks
+                   set status='failed',
+                       completed_at=now(),
+                       error_message=$2,
+                       updated_at=now()
+                 where task_id=$1
+                """,
+                row["task_id"],
+                f"pending timeout after {timeout_sec}s",
+            )
+            logger.error("task failed by pending timeout: task_id=%s timeout_sec=%s", row["task_id"], timeout_sec)
+
+    def _task_age_sec(self, started_at: datetime | None) -> float:
+        if not started_at:
+            return 0.0
+        return max(0.0, (utcnow() - started_at).total_seconds())
+
+    async def _reconcile_running_tasks_once(self, startup: bool = False):
+        rows = await self.db.fetch(
+            """
+            select task_id, worker_id, retry_count, started_at
+              from tasks
+             where status='running'
+             order by started_at asc nulls first
+            """
+        )
+        if startup and rows:
+            logger.warning("reconcile startup: found %s running task(s)", len(rows))
+
+        not_found_sec = int(self.cfg.dispatcher.reconcile_not_found_sec or 30)
+
+        for row in rows:
+            task_id = row["task_id"]
+            worker_id = row["worker_id"]
+            retry_count = int(row["retry_count"] or 0)
+            started_at = row["started_at"]
+
+            if not worker_id or worker_id not in self.clients:
+                await self._requeue_task(task_id, worker_id, "reconcile: missing worker mapping")
+                continue
+
+            try:
+                status_data = await self.clients[worker_id].task_status(task_id)
+            except Exception as e:
+                # Keep task as running for now; next reconcile tick will retry.
+                if startup:
+                    logger.warning(
+                        "reconcile startup check failed: task_id=%s worker_id=%s err=%s",
+                        task_id,
+                        worker_id,
+                        e,
+                    )
+                continue
+
+            status = str(status_data.get("status") or "unknown")
+            if status == "running":
+                continue
+
+            if status == "succeeded":
+                await self._finish_task(
+                    task_id=task_id,
+                    worker_id=worker_id,
+                    ok=True,
+                    result_path=status_data.get("result_path"),
+                    err=None,
+                    retry=False,
+                )
+                logger.info("reconcile updated succeeded: task_id=%s worker_id=%s", task_id, worker_id)
+                continue
+
+            if status == "failed":
+                err = str(status_data.get("error_message") or "reconcile: worker reported failed")
+                can_retry = retry_count < self.cfg.dispatcher.max_retries
+                await self._finish_task(
+                    task_id=task_id,
+                    worker_id=worker_id,
+                    ok=False,
+                    result_path=None,
+                    err=err,
+                    retry=can_retry,
+                )
+                logger.warning("reconcile updated failed: task_id=%s worker_id=%s err=%s", task_id, worker_id, err)
+                continue
+
+            if status == "not_found":
+                age_sec = self._task_age_sec(started_at)
+                if age_sec >= not_found_sec:
+                    await self._requeue_task(
+                        task_id,
+                        worker_id,
+                        f"reconcile: worker has no record after {int(age_sec)}s",
+                    )
+                continue
+
+            logger.warning(
+                "reconcile unknown status: task_id=%s worker_id=%s status=%s",
+                task_id,
+                worker_id,
+                status,
+            )
+
+    async def _reconcile_loop(self):
+        interval = max(1, int(self.cfg.dispatcher.reconcile_interval_sec or 5))
+        while not self._stop.is_set():
+            try:
+                await self._reconcile_running_tasks_once(startup=False)
+                await self._fail_old_pending_tasks_once()
+            except Exception as e:
+                logger.exception("reconcile loop error: %s", e)
+            await asyncio.sleep(interval)
+
+    async def _dispatch_one(self, job: dict[str, Any]):
         max_retries = self.cfg.dispatcher.max_retries
         task_id = job["task_id"]
         worker_id = job["worker_id"]
@@ -377,11 +429,11 @@ class Scheduler:
                 task_id=task_id,
                 file_path=job["file_path"],
                 file_name=job["file_name"],
-                options=job["options"]
+                options=job["options"],
             )
             resp = await asyncio.wait_for(
                 self.clients[worker_id].process(req),
-                timeout=self.cfg.dispatcher.task_timeout_sec
+                timeout=self.cfg.dispatcher.task_timeout_sec,
             )
             await self._finish_task(
                 task_id=task_id,
@@ -389,10 +441,9 @@ class Scheduler:
                 ok=True,
                 result_path=resp.result_path,
                 err=None,
-                retry=False
+                retry=False,
             )
         except Exception as e:
-            # 失败：worker cooldown，任务重试或失败
             self.cooldown.set(worker_id, self.cfg.dispatcher.cooldown_sec)
             err = f"{type(e).__name__}: {e}"
             can_retry = retry_count < max_retries
@@ -402,21 +453,13 @@ class Scheduler:
                 ok=False,
                 result_path=None,
                 err=err,
-                retry=can_retry
+                retry=can_retry,
             )
 
     async def _dispatch_loop(self):
         poll = self.cfg.dispatcher.poll_interval_ms / 1000.0
 
         while not self._stop.is_set():
-            now = time.monotonic()
-            if now - self._last_stale_check_at >= self._stale_check_interval_sec:
-                self._last_stale_check_at = now
-                recovered = await self._recover_stale_running_tasks()
-                if recovered:
-                    await self._reconcile_worker_inflight()
-
-            # 补满并发槽位，确保空闲 worker 能尽快拿到任务
             while len(self._running_jobs) < self._max_parallel_dispatch and not self._stop.is_set():
                 job = await self._claim_one_task()
                 if not job:
@@ -431,14 +474,13 @@ class Scheduler:
             done, _ = await asyncio.wait(
                 self._running_jobs,
                 timeout=poll,
-                return_when=asyncio.FIRST_COMPLETED
+                return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
                 continue
 
             self._running_jobs.difference_update(done)
             for task in done:
-                # _dispatch_one 里已经兜底，这里只做保险日志
                 if task.cancelled():
                     logger.warning("dispatch task cancelled")
                     continue

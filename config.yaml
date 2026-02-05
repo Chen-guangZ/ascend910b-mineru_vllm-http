@@ -1,12 +1,15 @@
 database_url: "postgresql://postgres:123456@127.0.0.1:5432/my_db"
 
 dispatcher:
-  poll_interval_ms: 200          # 抢任务循环间隔
+  poll_interval_ms: 200          # 调度轮询间隔(ms)
   max_retries: 3
-  task_timeout_sec: 3600         # running 超过这个时间可视为卡住（可扩展做回收）
+  task_timeout_sec: 3600         # 单任务调用总超时(s)
   http_timeout_sec: 3600
-  cooldown_sec: 60               # worker 连续失败后冷却
+  cooldown_sec: 60               # worker 连续失败后的冷却(s)
   healthcheck_interval_sec: 3
+  reconcile_interval_sec: 5      # 任务状态对账周期(s)
+  reconcile_not_found_sec: 30    # running任务在worker查无记录超过此秒数后回队列
+  pending_timeout_sec: 0         # pending超时失败(s); 0表示关闭
 
 workers:
   - worker_id: "npu0"
