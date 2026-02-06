@@ -1,13 +1,19 @@
 import json
 import logging
 import os
+import faulthandler
+import multiprocessing as mp
+import sys
+import threading
 import time
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from typing import Any, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="Mineru Worker Adapter", version="1.2")
@@ -20,6 +26,49 @@ logging.basicConfig(
 logger = logging.getLogger("worker_adapter")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+FAULT_DUMP_FILE = os.getenv("ADAPTER_FAULT_DUMP_FILE", "").strip()
+_FAULT_DUMP_FH = None
+
+
+def _configure_runtime_diagnostics() -> None:
+    global _FAULT_DUMP_FH
+    try:
+        if FAULT_DUMP_FILE:
+            fault_path = Path(FAULT_DUMP_FILE).resolve()
+            fault_path.parent.mkdir(parents=True, exist_ok=True)
+            _FAULT_DUMP_FH = fault_path.open("a", encoding="utf-8")
+            faulthandler.enable(file=_FAULT_DUMP_FH, all_threads=True)
+        else:
+            faulthandler.enable(all_threads=True)
+    except Exception as e:
+        logger.warning("faulthandler enable failed: %s", e)
+
+    def _main_excepthook(exc_type, exc_value, exc_traceback):
+        logger.critical("uncaught main-thread exception", exc_info=(exc_type, exc_value, exc_traceback))
+
+    def _thread_excepthook(args):
+        logger.critical(
+            "uncaught thread exception: thread=%s",
+            getattr(args.thread, "name", "unknown"),
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    def _unraisablehook(unraisable):
+        logger.critical(
+            "unraisable exception: %s",
+            unraisable.err_msg,
+            exc_info=(type(unraisable.exc_value), unraisable.exc_value, unraisable.exc_traceback),
+        )
+
+    sys.excepthook = _main_excepthook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _thread_excepthook  # type: ignore[assignment]
+    if hasattr(sys, "unraisablehook"):
+        sys.unraisablehook = _unraisablehook  # type: ignore[assignment]
+
+
+_configure_runtime_diagnostics()
 
 try:
     from mineru.cli.common import do_parse, read_fn
@@ -47,6 +96,11 @@ try:
     ADAPTER_PARSE_CONCURRENCY = max(1, int(os.getenv("ADAPTER_PARSE_CONCURRENCY", "1")))
 except ValueError:
     ADAPTER_PARSE_CONCURRENCY = 1
+
+try:
+    ADAPTER_CHILD_TIMEOUT_SEC = max(0, int(os.getenv("ADAPTER_CHILD_TIMEOUT_SEC", "0")))
+except ValueError:
+    ADAPTER_CHILD_TIMEOUT_SEC = 0
 
 PARSE_SEM = BoundedSemaphore(ADAPTER_PARSE_CONCURRENCY)
 STATUS_LOCK = Lock()
@@ -241,6 +295,193 @@ def load_task_status(task_id: str) -> dict[str, Any]:
     }
 
 
+def _move_or_merge_path(src: Path, dst: Path) -> bool:
+    if src.resolve() == dst.resolve():
+        return False
+
+    if not dst.exists():
+        shutil.move(str(src), str(dst))
+        return True
+
+    if src.is_dir() and dst.is_dir():
+        changed = False
+        for child in list(src.iterdir()):
+            if _move_or_merge_path(child, dst / child.name):
+                changed = True
+        try:
+            src.rmdir()
+        except OSError:
+            pass
+        return changed
+
+    logger.warning("skip flatten conflict: src=%s dst=%s", src, dst)
+    return False
+
+
+def _flatten_nested_output_if_needed(out_dir: Path, task_id: str) -> None:
+    moved_total = 0
+    max_depth = 4
+
+    for depth in range(1, max_depth + 1):
+        nested_dir = out_dir / task_id
+        if not nested_dir.is_dir():
+            break
+
+        children = list(nested_dir.iterdir())
+        if not children:
+            try:
+                nested_dir.rmdir()
+            except OSError:
+                pass
+            break
+
+        logger.warning(
+            "nested output detected: task_id=%s depth=%s nested_dir=%s",
+            task_id,
+            depth,
+            nested_dir,
+        )
+        moved_this_round = 0
+
+        for child in children:
+            target = out_dir / child.name
+            if child.resolve() == target.resolve():
+                if child.is_dir():
+                    for grand in list(child.iterdir()):
+                        if _move_or_merge_path(grand, out_dir / grand.name):
+                            moved_this_round += 1
+                    try:
+                        child.rmdir()
+                    except OSError:
+                        pass
+                continue
+
+            if _move_or_merge_path(child, target):
+                moved_this_round += 1
+
+        try:
+            nested_dir.rmdir()
+        except OSError:
+            pass
+
+        moved_total += moved_this_round
+        if moved_this_round == 0:
+            break
+
+    remain = out_dir / task_id
+    if remain.is_dir():
+        logger.warning("nested output remains after flatten: task_id=%s nested_dir=%s", task_id, remain)
+    elif moved_total > 0:
+        logger.info("flattened nested output: task_id=%s moved_entries=%s", task_id, moved_total)
+
+
+def _do_parse_subprocess_worker(
+    task_id: str,
+    file_path: str,
+    output_root: str,
+    p_lang: str,
+    backend: str,
+    server_url: str,
+    f_dump_orig_pdf: bool,
+    f_draw_layout_bbox: bool,
+    f_dump_md: bool,
+    result_queue: Any,
+) -> None:
+    try:
+        from mineru.cli.common import do_parse as child_do_parse, read_fn as child_read_fn
+
+        pdf_bytes = child_read_fn(Path(file_path))
+        child_do_parse(
+            output_dir=output_root,
+            pdf_file_names=[task_id],
+            pdf_bytes_list=[pdf_bytes],
+            p_lang_list=[p_lang],
+            backend=backend,
+            server_url=server_url,
+            f_dump_orig_pdf=f_dump_orig_pdf,
+            f_draw_layout_bbox=f_draw_layout_bbox,
+            f_dump_md=f_dump_md,
+        )
+        result_queue.put({"ok": True})
+    except BaseException as e:
+        result_queue.put({"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+
+def _run_do_parse_in_subprocess(
+    task_id: str,
+    file_path: Path,
+    p_lang: str,
+    backend: str,
+    server_url: str,
+    f_dump_orig_pdf: bool,
+    f_draw_layout_bbox: bool,
+    f_dump_md: bool,
+) -> tuple[bool, str | None, int | None]:
+    ctx = mp.get_context("spawn")
+    result_queue = ctx.Queue(maxsize=1)
+    proc = ctx.Process(
+        target=_do_parse_subprocess_worker,
+        args=(
+            task_id,
+            str(file_path),
+            str(OUTPUT_ROOT),
+            p_lang,
+            backend,
+            server_url,
+            f_dump_orig_pdf,
+            f_draw_layout_bbox,
+            f_dump_md,
+            result_queue,
+        ),
+        daemon=False,
+    )
+
+    proc.start()
+    timeout = ADAPTER_CHILD_TIMEOUT_SEC if ADAPTER_CHILD_TIMEOUT_SEC > 0 else None
+    proc.join(timeout=timeout)
+
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=5)
+        if proc.is_alive() and hasattr(proc, "kill"):
+            proc.kill()
+            proc.join(timeout=1)
+        try:
+            result_queue.close()
+            result_queue.join_thread()
+        except Exception:
+            pass
+        return False, f"TimeoutError: do_parse subprocess timeout after {ADAPTER_CHILD_TIMEOUT_SEC}s", proc.exitcode
+
+    exit_code = proc.exitcode
+    payload: dict[str, Any] | None = None
+    try:
+        payload = result_queue.get_nowait()
+    except Exception:
+        payload = None
+    finally:
+        try:
+            result_queue.close()
+            result_queue.join_thread()
+        except Exception:
+            pass
+
+    if isinstance(payload, dict) and payload.get("ok") is True and exit_code == 0:
+        return True, None, exit_code
+
+    if isinstance(payload, dict) and payload.get("ok") is False:
+        err = str(payload.get("error") or "do_parse subprocess failed")
+        if exit_code not in (None, 0):
+            err = f"{err} (exit_code={exit_code})"
+        return False, err, exit_code
+
+    if exit_code is None:
+        return False, "RuntimeError: do_parse subprocess ended with unknown exit code", exit_code
+    if exit_code < 0:
+        return False, f"RuntimeError: do_parse subprocess killed by signal {-exit_code}", exit_code
+    return False, f"RuntimeError: do_parse subprocess exited with code {exit_code}", exit_code
+
+
 @app.get("/health")
 def health():
     return {
@@ -249,7 +490,37 @@ def health():
         "parse_mode": "do_parse",
         "mineru_ready": do_parse is not None and read_fn is not None,
         "parse_concurrency": ADAPTER_PARSE_CONCURRENCY,
+        "child_timeout_sec": ADAPTER_CHILD_TIMEOUT_SEC,
     }
+
+
+@app.on_event("startup")
+def _on_startup():
+    logger.info(
+        "adapter startup: pid=%s output_root=%s mineru_base_url=%s parse_concurrency=%s fault_dump_file=%s",
+        os.getpid(),
+        OUTPUT_ROOT,
+        MINERU_BASE_URL,
+        ADAPTER_PARSE_CONCURRENCY,
+        FAULT_DUMP_FILE or "<stderr>",
+    )
+
+
+@app.on_event("shutdown")
+def _on_shutdown():
+    logger.warning("adapter shutdown: pid=%s", os.getpid())
+    if _FAULT_DUMP_FH is not None:
+        try:
+            _FAULT_DUMP_FH.flush()
+            _FAULT_DUMP_FH.close()
+        except Exception:
+            pass
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("unhandled adapter exception: method=%s path=%s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "internal adapter error"})
 
 
 @app.get("/task/status/{task_id}", response_model=TaskStatusResp)
@@ -298,19 +569,25 @@ def process(req: ProcessReq):
     start = time.monotonic()
 
     try:
-        pdf_bytes = read_fn(file_path)
         with PARSE_SEM:
-            do_parse(
-                output_dir=str(OUTPUT_ROOT),
-                pdf_file_names=[req.task_id],
-                pdf_bytes_list=[pdf_bytes],
-                p_lang_list=[p_lang],
+            ok, subproc_err, subproc_exit = _run_do_parse_in_subprocess(
+                task_id=req.task_id,
+                file_path=file_path,
+                p_lang=p_lang,
                 backend=backend,
                 server_url=server_url,
                 f_dump_orig_pdf=f_dump_orig_pdf,
                 f_draw_layout_bbox=f_draw_layout_bbox,
                 f_dump_md=f_dump_md,
             )
+        if not ok:
+            logger.error(
+                "do_parse subprocess failed: task_id=%s exit_code=%s err=%s",
+                req.task_id,
+                subproc_exit,
+                subproc_err,
+            )
+            raise RuntimeError(subproc_err or "do_parse subprocess failed")
     except Exception as e:
         err = f"{type(e).__name__}: {e}"
         mark_failed(req.task_id, out_dir, err)
@@ -321,6 +598,7 @@ def process(req: ProcessReq):
         )
 
     elapsed = round(time.monotonic() - start, 2)
+    _flatten_nested_output_if_needed(out_dir, req.task_id)
     mark_succeeded(req.task_id, out_dir)
     logger.info("task finished: task_id=%s elapsed_sec=%s output=%s", req.task_id, elapsed, out_dir)
 

@@ -67,6 +67,7 @@ class Scheduler:
             )
 
         await self._reconcile_running_tasks_once(startup=True)
+        await self._sync_worker_inflight_from_tasks()
 
         self._healthcheck_task = asyncio.create_task(self._healthcheck_loop())
         self._reconcile_task = asyncio.create_task(self._reconcile_loop())
@@ -138,10 +139,11 @@ class Scheduler:
     async def _choose_worker(self) -> str | None:
         rows = await self.db.fetch(
             """
-            select worker_id, inflight, weight
+            select worker_id
               from workers
              where is_healthy=true
-             order by (inflight::float / greatest(weight,1)) asc, random()
+               and inflight=0
+             order by random()
             """
         )
         for r in rows:
@@ -150,6 +152,32 @@ class Scheduler:
                 continue
             return wid
         return None
+
+    async def _sync_worker_inflight_from_tasks(self):
+        worker_ids = [w.worker_id for w in self.cfg.workers]
+        if not worker_ids:
+            return
+        await self.db.execute(
+            """
+            with worker_set as (
+                select unnest($1::text[]) as worker_id
+            ),
+            running as (
+                select worker_id, count(*)::int as cnt
+                  from tasks
+                 where status='running'
+                   and worker_id = any($1::text[])
+                 group by worker_id
+            )
+            update workers w
+               set inflight=coalesce(r.cnt, 0),
+                   updated_at=now()
+              from worker_set ws
+              left join running r on r.worker_id=ws.worker_id
+             where w.worker_id=ws.worker_id
+            """,
+            worker_ids,
+        )
 
     async def _claim_one_task(self):
         conn, tx = await self.db.transaction()
@@ -170,6 +198,7 @@ class Scheduler:
 
             worker_id = await self._choose_worker()
             if not worker_id:
+                logger.debug("no idle healthy worker available for task_id=%s", row["task_id"])
                 await tx.rollback()
                 return None
 
@@ -418,6 +447,7 @@ class Scheduler:
             try:
                 await self._reconcile_running_tasks_once(startup=False)
                 await self._fail_old_pending_tasks_once()
+                await self._sync_worker_inflight_from_tasks()
             except Exception as e:
                 logger.exception("reconcile loop error: %s", e)
             await asyncio.sleep(interval)

@@ -11,15 +11,22 @@ MEM_UTIL="${MEM_UTIL:-0.8}"
 MINERU_SERVER_BIN="${MINERU_SERVER_BIN:-mineru-openai-server}"
 UVICORN_BIN="${UVICORN_BIN:-uvicorn}"
 MINERU_WARMUP_SEC="${MINERU_WARMUP_SEC:-2}"
+ADAPTER_RESTART_DELAY_SEC="${ADAPTER_RESTART_DELAY_SEC:-2}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_DIR="${SCRIPT_DIR}/logs"
 PID_DIR="${SCRIPT_DIR}/pids"
 OUTPUT_ROOT="${SCRIPT_DIR}/output"
+SUPERVISOR_SCRIPT="${SCRIPT_DIR}/scripts/supervise-adapter.sh"
 
 cd "${SCRIPT_DIR}"
 
 mkdir -p "${LOG_DIR}" "${PID_DIR}" "${OUTPUT_ROOT}"
+
+if [[ ! -f "${SUPERVISOR_SCRIPT}" ]]; then
+  echo "[ERR] supervisor script not found: ${SUPERVISOR_SCRIPT}"
+  exit 1
+fi
 
 is_running() {
   local pid="$1"
@@ -77,7 +84,9 @@ for idx in "${!DEVICES[@]}"; do
   start_bg "${name}" bash -lc \
     "export MINERU_BASE_URL=http://127.0.0.1:${mineru_port}; \
      export OUTPUT_ROOT='${OUTPUT_ROOT}'; \
-     exec ${UVICORN_BIN} adapter.main:app --host ${HOST} --port ${adapter_port} --no-access-log"
+     export PYTHONFAULTHANDLER=1; \
+     export ADAPTER_FAULT_DUMP_FILE='${LOG_DIR}/adapter_${adapter_port}.fault.log'; \
+     exec bash '${SUPERVISOR_SCRIPT}' '${UVICORN_BIN}' 'adapter.main:app' '${HOST}' '${adapter_port}' '${ADAPTER_RESTART_DELAY_SEC}'"
 done
 
 echo "[OK] started services"
