@@ -216,6 +216,7 @@ class Scheduler:
         result_path: str | None,
         err: str | None,
         retry: bool,
+        backend_used: str | None = None,
     ):
         await self.db.execute(
             "update workers set inflight=greatest(inflight-1,0), updated_at=now() where worker_id=$1",
@@ -229,12 +230,14 @@ class Scheduler:
                    set status='succeeded',
                        completed_at=now(),
                        result_path=$2,
+                       backend=coalesce($3, backend),
                        error_message=null,
                        updated_at=now()
                  where task_id=$1
                 """,
                 task_id,
                 result_path,
+                backend_used,
             )
             logger.info("task succeeded: task_id=%s worker_id=%s result_path=%s", task_id, worker_id, result_path)
             return
@@ -372,6 +375,7 @@ class Scheduler:
                     result_path=status_data.get("result_path"),
                     err=None,
                     retry=False,
+                    backend_used=None,
                 )
                 logger.info("reconcile updated succeeded: task_id=%s worker_id=%s", task_id, worker_id)
                 continue
@@ -386,6 +390,7 @@ class Scheduler:
                     result_path=None,
                     err=err,
                     retry=can_retry,
+                    backend_used=None,
                 )
                 logger.warning("reconcile updated failed: task_id=%s worker_id=%s err=%s", task_id, worker_id, err)
                 continue
@@ -435,6 +440,9 @@ class Scheduler:
                 self.clients[worker_id].process(req),
                 timeout=self.cfg.dispatcher.task_timeout_sec,
             )
+            backend_used = None
+            if isinstance(resp.meta, dict) and resp.meta.get("backend") is not None:
+                backend_used = str(resp.meta.get("backend"))
             await self._finish_task(
                 task_id=task_id,
                 worker_id=worker_id,
@@ -442,6 +450,7 @@ class Scheduler:
                 result_path=resp.result_path,
                 err=None,
                 retry=False,
+                backend_used=backend_used,
             )
         except Exception as e:
             self.cooldown.set(worker_id, self.cfg.dispatcher.cooldown_sec)
@@ -454,6 +463,7 @@ class Scheduler:
                 result_path=None,
                 err=err,
                 retry=can_retry,
+                backend_used=None,
             )
 
     async def _dispatch_loop(self):

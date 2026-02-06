@@ -47,3 +47,9 @@ create table if not exists workers (
   last_error      text,
   updated_at      timestamptz not null default now()
 );
+
+alter table if exists tasks
+  add column if not exists dedupe_key text;
+
+create index if not exists idx_tasks_dedupe_key
+  on tasks(dedupe_key);
