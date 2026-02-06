@@ -8,6 +8,10 @@ HOST="${HOST:-0.0.0.0}"
 
 ENGINE="${ENGINE:-vllm}"
 MEM_UTIL="${MEM_UTIL:-0.8}"
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-256}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-16384}"
+MINERU_EXTRA_ARGS="${MINERU_EXTRA_ARGS:-}"
 MINERU_SERVER_BIN="${MINERU_SERVER_BIN:-mineru-openai-server}"
 UVICORN_BIN="${UVICORN_BIN:-uvicorn}"
 MINERU_WARMUP_SEC="${MINERU_WARMUP_SEC:-2}"
@@ -68,7 +72,11 @@ for idx in "${!DEVICES[@]}"; do
   start_bg "${name}" bash -lc \
     "export ASCEND_RT_VISIBLE_DEVICES='${dev_id}'; \
      export DEVICE_ID='${dev_id}'; \
-     exec ${MINERU_SERVER_BIN} --engine ${ENGINE} --port ${mineru_port} --gpu-memory-utilization ${MEM_UTIL}"
+     exec ${MINERU_SERVER_BIN} --engine ${ENGINE} --port ${mineru_port} --gpu-memory-utilization ${MEM_UTIL} \
+       --max-num-batched-tokens ${MAX_NUM_BATCHED_TOKENS} \
+       --max-num-seqs ${MAX_NUM_SEQS} \
+       --max-model-len=${MAX_SEQ_LEN} \
+       ${MINERU_EXTRA_ARGS}"
 done
 
 if [[ "${MINERU_WARMUP_SEC}" -gt 0 ]]; then

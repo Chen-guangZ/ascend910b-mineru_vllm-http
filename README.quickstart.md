@@ -1,16 +1,16 @@
-# Quickstart（最短上手版）
+# Quickstart（最短上手） 昇腾设备
+https://opendatalab.github.io/MinerU/zh/usage/acceleration_cards/Ascend/
 
-目标：最少命令把系统跑起来，并能快速定位常见故障。
-
----
+wget https://gcore.jsdelivr.net/gh/opendatalab/MinerU@master/docker/china/npu.Dockerfile
+docker build --network=host -t mineru:npu-vllm-latest -f npu.Dockerfile .
 
 ## 1) 安装依赖
 
 ```bash
 pip install -r requierments.txt
+uv sync
 ```
 
----
 
 ## 2) 初始化数据库（首次）
 
@@ -18,7 +18,7 @@ pip install -r requierments.txt
 psql -h 127.0.0.1 -p 5432 -U postgres -d my_db -f scripts/init_db.sql
 ```
 
-仅补去重字段（已有库增量）：
+如果你只需要补 `dedupe_key` 增量：
 
 ```sql
 alter table if exists tasks
@@ -28,38 +28,28 @@ create index if not exists idx_tasks_dedupe_key
   on tasks(dedupe_key);
 ```
 
----
+## 3) 启动服务
 
-## 3) 容器内启动 MinerU + Adapter
+### 3.1 容器内启动 MinerU + Adapter
 
 ```bash
 chmod +x start-all.sh stop-all.sh
 ./start-all.sh
 ```
 
-常用启动示例：
+常用参数示例：
 
 ```bash
-DEVICES_CSV=0,1 ./start-all.sh
-DEVICES_CSV=0,1 ADAPTER_CHILD_TIMEOUT_SEC=7200 ./start-all.sh
+DEVICES_CSV=0,1 MINERU_BASE_PORT=30000 ADAPTER_BASE_PORT=31000 ./start-all.sh
 ```
 
-说明：
-
-- `start-all.sh` 会启动 `30000+` MinerU 与 `31000+` adapter
-- adapter 已带守护重启（端口挂了会自动拉起）
-
----
-
-## 4) 外部启动 dispatcher（8000）
+### 3.2 容器外启动 Dispatcher（8000）
 
 ```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
----
-
-## 5) 健康检查
+## 4) 关键健康检查
 
 ```bash
 curl http://127.0.0.1:8000/health
@@ -67,11 +57,9 @@ curl http://127.0.0.1:8000/v1/workers
 curl http://127.0.0.1:31000/health
 ```
 
----
+## 5) 快速提交任务
 
-## 6) 提交任务
-
-文件路径任务：
+### 文件路径任务
 
 ```bash
 curl -X POST http://127.0.0.1:8000/v1/tasks \
@@ -87,7 +75,7 @@ curl -X POST http://127.0.0.1:8000/v1/tasks \
   }'
 ```
 
-上传任务：
+### 上传任务
 
 ```bash
 curl -X POST http://127.0.0.1:8000/v1/tasks/upload \
@@ -97,59 +85,42 @@ curl -X POST http://127.0.0.1:8000/v1/tasks/upload \
   -F "request_id=req_upload_001"
 ```
 
----
-
-## 7) 查任务结果
+## 6) 查询任务结果
 
 ```bash
 curl http://127.0.0.1:8000/v1/tasks/<task_id>
 ```
 
-状态：
+状态说明：
 
-- `pending`
-- `running`
-- `succeeded`（看 `result_path`）
-- `failed`（看 `error_message`）
+- `pending`：等待调度
+- `running`：正在处理
+- `succeeded`：成功（看 `result_path`）
+- `failed`：失败（看 `error_message`）
 
----
-
-## 8) 一键停止（容器内）
+## 7) 一键停止（容器内）
 
 ```bash
 ./stop-all.sh
 ```
 
----
+## 8) 最常见故障定位命令
 
-## 9) 最关键排障命令
-
-看日志目录：
+查看日志：
 
 ```bash
 ls -lah logs
+tail -n 200 logs/adapter_31000.log
+tail -n 200 logs/mineru_30000.log
 ```
 
-看某个 adapter：
+查 worker 状态：
 
 ```bash
-tail -n 200 logs/adapter_31001.log
-tail -n 200 logs/adapter_31001.fault.log
+curl http://127.0.0.1:8000/v1/workers
 ```
 
-确认是否发生自动重启：
-
-```bash
-grep -n "SUPERVISOR" logs/adapter_31001.log | tail -n 20
-```
-
-看 MinerU 后端：
-
-```bash
-tail -n 200 logs/mineru_30001.log
-```
-
-查 DB 最近任务：
+查 stuck 任务：
 
 ```sql
 select task_id,status,worker_id,retry_count,backend,result_path,error_message,updated_at
@@ -158,3 +129,8 @@ order by updated_at desc
 limit 50;
 ```
 
+如果出现 `ReadTimeout`：
+
+- 增大 `config.yaml` 的 `dispatcher.http_timeout_sec`
+- 保证 `dispatcher.task_timeout_sec >= dispatcher.http_timeout_sec`
+- 重启 8000 服务
